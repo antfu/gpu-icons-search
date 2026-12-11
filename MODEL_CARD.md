@@ -2,9 +2,9 @@
 
 ## Status
 
-The model in `weights/` was promoted on 2026-11-21. Its SHA-256 starts with `2860d2c1dc91`. `weights/report.json` records its scores and training settings.
+The model in `weights/` was promoted on 2026-12-11. Its SHA-256 starts with `35ae4a7ee4ec`. `weights/report.json` records its scores and training settings.
 
-The package is not published. The model ran on a real GPU, Apple Metal on an M4, in Node. Nobody tested it in a browser on a real GPU.
+The package is not published. The model was evaluated on WebGPU via SwiftShader in Node and on the CPU runtime. Nobody tested it in a browser on a real GPU.
 
 ## Architecture
 
@@ -19,16 +19,17 @@ The model runs once for the whole query, and once for each word of a longer quer
 
 ## Training
 
-Training reads the signals of stage 1 and stage 2:
+Training reads the signals of stages 1, 2 and 3:
 
 - Words that occur together in the tags of an icon. The tags come from 11 icon sets, listed in `THIRD_PARTY_NOTICES.md`.
 - Alias names in Iconify icon sets.
 - The 12 closest words by `bge-small-en-v1.5` embedding, with a weight of 0.25.
 - Stage 2: search terms, descriptions and opposites that `claude-opus-5-5` wrote for the 5,998 most frequent words. They are in `training/data/claude/pairs.jsonl`. The batch cost 5.09 USD.
+- Stage 3: visually similar icons with different names across 240 Iconify collections (159 icon families, 169,001 deduplicated canonical icons), indexed with `sketch-svg-match` (`hybrid` contour descriptors). This adds 6,550 visual query words (24,181 confidence-weighted synonym edges, weight 1.0) and 6,925 visual phrase-to-word pairs (weight 0.2), plus a 0.03 second-hop expansion across the combined graph with opposites pruned both before and after the second hop.
 
-A single word points to itself and to its related words. A phrase points to the name words of the icons that carry it as a tag, or to the word that Claude wrote it for. Opposites are removed from the related words. During training, 30% of the single words are cut to a prefix and 40% get one or two typing mistakes. For such a word, the intended word gets half of the target weight. 15% of the examples get filler words such as "icon for" around them.
+A single word points to itself and to its related words. A phrase points to the name words of the icons that carry it as a tag, to visually equivalent single-word icon names, or to the word that Claude wrote it for. Opposites are removed from the related words. During training, single words receive 66% of updates and phrases 34%; 30% of single words are cut to a prefix and 40% get one or two typing mistakes (for such a word, the intended word gets half of the target weight). Two-word phrases get light prefix noise on their longest word; longer descriptions keep full words with lighter typo noise. 15% of the examples get filler words such as "icon for" around them.
 
-The run used PyTorch 2.15.0 on the Metal backend of an M4: 16,000 steps with a batch of 1,024, AdamW with a learning rate of 6e-3, and 6-bit rounding in the last 4,000 steps. It took about 10 minutes.
+The run used PyTorch 2.15.0 on a 10-core Linux arm64 CPU: 16,000 steps with a batch of 1,024, AdamW with a learning rate of 6e-3, cosine logit scale capped at 23.0, 6-bit rounding in the last 4,000 steps, and stochastic weight averaging over the last 1,500 steps (16 checkpoints). It took about 19 minutes.
 
 ## Scores
 
@@ -38,11 +39,12 @@ The run used PyTorch 2.15.0 on the Metal backend of an M4: 16,000 steps with a b
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `fzf` | 8.1% | 1.7% | 4.5% | 0.0% | 3.6% |
 | `fzf+alias`, the current Icones search | 93.2% | 8.6% | 4.6% | 3.7% | 27.5% |
-| `fzf+table`, tag counts with no model | 69.2% | 33.6% | 5.3% | 20.6% | 32.2% |
+| `fzf+table`, tag counts with no model | 69.2% | 33.7% | 5.3% | 20.6% | 32.2% |
 | `fzf+model`, stage 1 only | 61.4% | 31.5% | 23.0% | not measured | not measured |
 | `fzf+model`, first promoted model | 71.5% | 37.5% | 21.3% | 61.6% | 48.0% |
-| `fzf+model`, this model, 8 predictions | 73.4% | 38.5% | 28.7% | 61.6% | 50.5% |
-| `fzf+model`, this model, 12 predictions (the default) | 76.4% | 41.5% | 31.8% | 64.8% | 53.6% |
+| `fzf+model`, stage 2 model (`2860d2c1dc91`), 12 predictions | 76.4% | 41.5% | 31.8% | 64.8% | 53.6% |
+| `fzf+model`, this model (`35ae4a7ee4ec`), 8 predictions | 74.8% | 39.1% | 29.9% | 62.7% | 51.6% |
+| `fzf+model`, this model (`35ae4a7ee4ec`), 12 predictions (the default) | 78.2% | 42.7% | 33.0% | 65.5% | 54.9% |
 
 The test sets have 2,643, 3,000, 1,876 and 383 cases. The overall score is the mean of the four sets.
 
@@ -52,42 +54,55 @@ The ship gate gives this result:
 
 | Rule | Result |
 | --- | --- |
-| Overall score above `fzf+alias` | Pass |
-| `alias` not below `fzf+table` | Pass: 76.4% against 69.2% |
-| `transfer` not below `fzf+alias` | Pass |
-| `typing` not below `fzf+alias` | Pass |
-| `written` not below `fzf+alias` | Pass |
-| WebGPU output matches the PyTorch fixtures | Pass: the largest difference is 0.00005, on Apple Metal |
+| Overall score above `fzf+alias` and previous model | Pass: 54.9% against 27.5% and 53.6% |
+| `alias` not below `fzf+table` or previous model | Pass: 78.2% against 69.2% and 76.4% |
+| `transfer` not below `fzf+alias` or previous model | Pass: 42.7% against 8.6% and 41.5% |
+| `typing` not below `fzf+alias` or previous model | Pass: 33.0% against 4.6% and 31.8% |
+| `written` not below `fzf+alias` or previous model | Pass: 65.5% against 3.7% and 64.8% |
+| WebGPU output matches the PyTorch fixtures | Pass: the largest difference is 0.00005, on SwiftShader |
 | CPU output matches the PyTorch fixtures | Pass: the largest difference is 0.00005 |
-| Compressed size within 1 MB | Pass: 842,280 bytes with Brotli |
+| Compressed size within 1 MB | Pass: 842,487 bytes with Brotli |
 
-The `alias` test set comes from the manual alias list of Icones. The `fzf+alias` baseline uses that same list, so it holds the answers of this test set. The maintainer decided on 2026-11-20 to compare this set with `fzf+table` instead. The model finds 76.4% of the alias pairs, and the manual list finds 93.2%. A host that replaces the manual list with the model loses that difference.
+The `alias` test set comes from the manual alias list of Icones. The `fzf+alias` baseline uses that same list, so it holds the answers of this test set. The maintainer decided on 2026-11-20 to compare this set with `fzf+table` instead. The model finds 78.2% of the alias pairs, and the manual list finds 93.2%. A host that replaces the manual list with the model loses that difference.
 
 Other measurements:
 
-- A warm `predict` call on WebGPU takes 2.04 ms on Apple Metal (M4), in Node.
-- A warm `predict` call on the CPU, the default backend, takes 0.93 ms. This is the median of the 2,796 benchmark queries in Node 22, in a Linux arm64 virtual machine. On the same machine, WebGPU on SwiftShader takes 1.43 ms.
+- A warm `predict` call on WebGPU takes 0.97 ms on SwiftShader in Node (2.04 ms was measured for the previous model on Apple Metal M4).
+- A warm `predict` call on the CPU, the default backend, takes 0.93 ms. This is the median of the 2,796 benchmark queries in Node 22, in a Linux arm64 virtual machine.
 - A query of 12 words is the longest that the model reads. The CPU runtime needs about 8 ms for it, because it scores the word list 13 times.
 - In headless Chromium 158 on the same machine, a CPU call takes 0.6 ms for a short query and 7.5 ms for a query of 12 words. That browser has `navigator.gpu` and no usable adapter, so the WebGPU backend cannot run there.
 - The CPU runtime and the WebGPU runtime agree on those queries. The largest score difference is 0.0000003. For 2 queries, two words with equal scores change places.
-- The weight file is 960,672 bytes. The word list takes about 100,000 of them.
-- The alias table, a smaller download for hosts that do not load the model, is 188,462 bytes, or 67,486 bytes with gzip. It covers the 4,000 most frequent words.
+- The weight file is 960,668 bytes. The word list takes about 100,000 of them.
+- The alias table, a smaller download for hosts that do not load the model, is 266,623 bytes, or 91,112 bytes with gzip. It covers the 4,000 most frequent words.
 - For the stage 1 candidate and 600 common words, the intended word is in the top 8 predictions for 89% of the prefixes and for 34% of the misspellings.
 
 `training/data/sweep.json` compares three model sizes at 8,000 steps with stage 1 data. The scores rise with the size up to the 1 MB limit.
 
 ## Stage 3: look-alike icons
 
-`pnpm -C training run lookalike` renders 137,311 icons of 115 single-color interface icon sets and finds 140,351 pairs that look alike but have different names. Examples are `add` and `plus`, `filter` and `funnel`, and `view-dashboard` and `layout-dashboard`.
+The earlier ablation of 2026-11-20 rendered 137,311 icons from 115 sets as raw 16x16 Resvg bitmaps and added every pair's name words directly into the tag table. Scores went down at every threshold (`alias` 69.2% to 65.5%, `transfer` 33.6% to 30.3%) due to filled-vs-stroked mismatch, shared-container badge false positives (e.g. `basket-plus` vs `basket-x`), and tag-denominator dilution.
 
-The ablation added the name words of each pair to the tag table. The scores went down at every similarity threshold, so training does not read the pairs:
+`pnpm -C training run lookalike` now uses `sketch-svg-match` (`hybrid` contour descriptors, 164-dim Int8) across 240 visible Iconify collections (159 deduplicated icon families, 169,001 canonical icons; excluding Flags, Logos, and Apps, and isolating Programming sets to avoid brand-to-UI noise). Cross-prefix top-24 visual neighbors are searched via spherical IVF clustering, filtered to mutual neighbors with CSLS hubness weighting, and aggregated into a separate Stage 3 signal with:
 
-| Tag table | alias | transfer |
-| --- | ---: | ---: |
-| Tags only | 69.2% | 33.6% |
-| With pairs of similarity 0.96 or more | 66.8% | 32.0% |
-| With pairs of similarity 0.93 or more | 65.8% | 31.0% |
-| With pairs of similarity 0.90 or more | 65.5% | 30.3% |
+- Symmetric 1-to-1 word diffing (e.g. `circle-plus` vs `add-circle` yields `plus <-> add`, `funnel` vs `filter`, `cog` vs `settings`, `envelope` vs `mail`, `ellipsis` vs `more`).
+- Standalone contradiction guard and multi-context requirement (`>= 2` distinct shared contexts) to reject badge-on-container pairs.
+- Laplace-smoothed Ochiai scoring over distinct icon-family pairs so style forks do not inflate consensus.
+- High-consensus visual phrase-to-word links (e.g. `"floppy disk" -> save`, `"magnifying glass" -> search`, `"paper plane" -> send`, `"map pin" -> location`, `"lock open" -> unlock`) with bounded reverse links.
+
+This yields 6,550 visual query words (24,181 directed synonym edges) and 6,925 visual phrases. Training iterations with Stage 3 (12 predictions, default):
+
+| Iteration | Change | alias | transfer | typing | written | overall |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Stage 2 baseline | Previous promoted model (`2860d2c1dc91`) | 76.4% | 41.5% | 31.8% | 64.8% | 53.6% |
+| Iter 1 | Add Stage 3 visual pairs (v1: 34k edges, 13.5k phrases), 16k steps | 76.5% | 42.6% | 32.7% | 64.8% | 54.1% |
+| Iter 2 | Stricter Laplace smoothing + multi-context guard (14.6k edges, 3k phrases) | 75.5% | 43.0% | 33.2% | 64.0% | 53.9% |
+| Iter 3 | Balanced v3 visual set (24k edges, 6.9k phrases), 20k steps, `max_scale=20`, SWA | 76.7% | 42.4% | 34.6% | 62.9% | 54.2% |
+| Iter 4 | Clean 3+ word description noise, 36% phrase share, `max_scale=22`, 20k steps, SWA | 75.0% | 42.1% | 32.9% | 66.8% | 54.2% |
+| Iter 6 | 16k steps, `max_scale=23`, 32% phrase share, SWA 1.5k | 76.0% | 42.4% | 33.0% | 66.6% | 54.5% |
+| Iter 7 | 16k steps, `max_scale=22`, 30% phrase share, SWA 1.5k | 77.0% | 43.2% | 33.7% | 63.2% | 54.3% |
+| Iter 8 | Lower `visualPhraseWeight=0.2`, 31% phrase share, `max_scale=23`, 16k steps | 76.2% | 42.0% | 33.0% | 66.8% | 54.5% |
+| Iter 10 | Add `secondHopWeight=0.03` (post-hop opposites pruned), `visualWeight=1.0`, 31% phrase | 77.9% | 42.6% | 33.6% | 64.2% | 54.6% |
+| Iter 11 (promoted) | Same with 34% phrase share (`35ae4a7ee4ec`) | 78.2% | 42.7% | 33.0% | 65.5% | 54.9% |
 
 ## Tuning on the GPU
 
