@@ -98,8 +98,8 @@ class TrainingData:
         weights = np.array([query["weight"] for query in data["queries"]], dtype=np.float64)
         phrase = np.array([len(text) > 1 for text in self.texts])
         # Phrases are many and each one is rare. Give them a fixed share of the examples.
-        weights[phrase] *= 0.3 / weights[phrase].sum()
-        weights[~phrase] *= 0.7 / weights[~phrase].sum()
+        weights[phrase] *= 0.34 / weights[phrase].sum()
+        weights[~phrase] *= 0.66 / weights[~phrase].sum()
         self.cumulative = np.cumsum(weights)
 
     def _words(self, index: int, prefix: float, typo: float) -> list[str]:
@@ -108,8 +108,14 @@ class TrainingData:
         text = self.texts[index]
         if len(text) == 1:
             words = [add_noise(text[0], rng, prefix, typo)]
+        elif len(text) == 2:
+            longest = max(range(len(text)), key=lambda i: len(text[i]))
+            words = [
+                add_noise(word, rng, prefix * 0.25 if i == longest else 0.0, typo * 0.4)
+                for i, word in enumerate(text)
+            ]
         else:
-            words = [add_noise(word, rng, 0.0, typo * 0.5) for word in text]
+            words = [add_noise(word, rng, 0.0, typo * 0.4) for word in text]
         if rng.random() < 0.15:
             words = rng.choice(FILLER_BEFORE).split(" ") + words
             if rng.random() < 0.4:

@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import process from 'node:process'
 import { splitWords } from './iconify'
+import { readVisualSignals } from './lookalike'
 import { cacheDir, dataDir, readJSON, readJSONL, writeJSON } from './paths'
 import { buildWordTable, collectWordGroups } from './table'
 import { readTrainingTags } from './tags'
@@ -51,13 +52,19 @@ export interface TargetOptions {
   secondHopWeight: number
   /** Weight of a pair that Claude wrote, relative to the best neighbor from the tags. 0 turns stage 2 off. */
   claudeWeight: number
+  /** Weight of visual word synonyms from `sketch-svg-match`. 0 turns stage 3 off. */
+  visualWeight: number
+  /** Weight of visual phrase-to-word pairs from `sketch-svg-match`. 0 turns them off. */
+  visualPhraseWeight: number
 }
 
 export const DEFAULT_TARGET_OPTIONS: TargetOptions = {
   teacherWeight: 0.25,
   tagPower: 0.5,
-  secondHopWeight: 0,
+  secondHopWeight: 0.03,
   claudeWeight: 1,
+  visualWeight: 1,
+  visualPhraseWeight: 0.2,
 }
 
 export interface TrainingQuery {
@@ -206,11 +213,102 @@ function toTargets(weights: Map<string, number>, index: Map<string, number>): Tr
     ])
 }
 
+function buildDirectNeighbors(
+  words: string[],
+  tagTable: WordTable,
+  teacher: WordTable,
+  written: WrittenPairs,
+  visualWords: Map<string, [string, number][]>,
+  options: TargetOptions,
+): Map<string, Map<string, number>> {
+  return new Map(words.map((word) => {
+    const weights = new Map<string, number>()
+    for (const { word: related, score } of relative(tagTable.get(word) ?? []))
+      addWeight(weights, related, score ** options.tagPower)
+    for (const { word: related, score } of teacher.get(word) ?? [])
+      addWeight(weights, related, options.teacherWeight * score)
+    if (options.visualWeight > 0) {
+      for (const [related, score] of visualWords.get(word) ?? [])
+        addWeight(weights, related, options.visualWeight * Math.tanh(score * 1.1))
+    }
+    if (options.claudeWeight > 0) {
+      for (const [related, weight] of written.words.get(word) ?? [])
+        addWeight(weights, related, options.claudeWeight * Math.min(weight, 2))
+      for (const related of [
+        ...weights.keys(),
+      ].filter(related => written.opposites.has(`${word} ${related}`)))
+        weights.delete(related)
+    }
+    return [word, weights]
+  }))
+}
+
+function expandSecondHop(
+  word: string,
+  direct: Map<string, Map<string, number>>,
+  weights: Map<string, number>,
+  written: WrittenPairs,
+  options: TargetOptions,
+): void {
+  if (options.secondHopWeight <= 0)
+    return
+  for (const [middle, first] of direct.get(word)!) {
+    for (const [related, second] of direct.get(middle) ?? []) {
+      if (related !== word && !(options.claudeWeight > 0 && written.opposites.has(`${word} ${related}`)))
+        addWeight(weights, related, options.secondHopWeight * first * second)
+    }
+  }
+}
+
+function mergeVisualPhrases(
+  phrases: Map<string, Map<string, number>>,
+  visual: ReturnType<typeof readVisualSignals>,
+  weight: number,
+): void {
+  if (weight <= 0 || !visual)
+    return
+  for (const [phrase, targets] of Object.entries(visual.phrases)) {
+    const best = targets[0]?.[1] ?? 1
+    for (const [target, score] of targets)
+      addPair(phrases, phrase, target, weight * Math.tanh(score * 0.25) * (score / best))
+  }
+}
+
+function buildPhraseQueries(
+  inVocabulary: Set<string>,
+  index: Map<string, number>,
+  written: WrittenPairs,
+  visual: ReturnType<typeof readVisualSignals>,
+  options: TargetOptions,
+): TrainingQuery[] {
+  const phrases = phraseTargets(inVocabulary)
+  if (options.claudeWeight > 0) {
+    for (const [phrase, targets] of written.phrases) {
+      for (const [target, weight] of targets)
+        addPair(phrases, phrase, target, options.claudeWeight * weight)
+    }
+  }
+  mergeVisualPhrases(phrases, visual, options.visualPhraseWeight)
+  const result: TrainingQuery[] = []
+  for (const [phrase, weights] of phrases) {
+    const best = Math.max(...weights.values())
+    const scaled = new Map([...weights].map(([word, weight]) => [word, weight / best]))
+    if (scaled.size > 0) {
+      result.push({
+        text: phrase,
+        weight: Math.sqrt(best),
+        targets: toTargets(scaled, index),
+      })
+    }
+  }
+  return result
+}
+
 /**
  * Build the training targets.
  * A single word points to itself, to the words that share icons with it, to its teacher neighbors,
- * and to the words of the stage 2 pairs. A phrase points to the name words of the icons that carry it as a tag,
- * or to the word that Claude wrote it for.
+ * to the words of the stage 2 pairs, and to visual synonyms from stage 3. A phrase points to the name
+ * words of the icons that carry it as a tag, visually matching icons, or the word that Claude wrote it for.
  */
 export async function buildTrainingData(options: TargetOptions = DEFAULT_TARGET_OPTIONS): Promise<TrainingData> {
   const vocabulary = readJSON<string[]>(join(cacheDir, 'vocabulary.json'))
@@ -224,6 +322,10 @@ export async function buildTrainingData(options: TargetOptions = DEFAULT_TARGET_
   }
   const tagTable = buildWordTable(groups, inVocabulary, TABLE_NEIGHBORS)
   const written = loadWrittenPairs(inVocabulary)
+  const visual = options.visualWeight > 0 || options.visualPhraseWeight > 0
+    ? readVisualSignals()
+    : undefined
+  const visualWords = new Map(Object.entries(visual?.words ?? {}))
   const words = [
     ...new Set([
       ...vocabulary,
@@ -231,64 +333,26 @@ export async function buildTrainingData(options: TargetOptions = DEFAULT_TARGET_
       ...(options.claudeWeight > 0
         ? written.words.keys()
         : []),
+      ...(options.visualWeight > 0
+        ? visualWords.keys()
+        : []),
     ]),
   ]
   const teacher = await teacherTable(words, vocabulary)
-
-  /** Direct neighbors of a word, from the tags and from the teacher */
-  const direct = new Map(words.map((word) => {
-    const weights = new Map<string, number>()
-    for (const { word: related, score } of relative(tagTable.get(word) ?? []))
-      addWeight(weights, related, score ** options.tagPower)
-    for (const { word: related, score } of teacher.get(word) ?? [])
-      addWeight(weights, related, options.teacherWeight * score)
-    if (options.claudeWeight > 0) {
-      for (const [related, weight] of written.words.get(word) ?? [])
-        addWeight(weights, related, options.claudeWeight * Math.min(weight, 2))
-      for (const related of [
-        ...weights.keys(),
-      ].filter(related => written.opposites.has(`${word} ${related}`)))
-        weights.delete(related)
-    }
-    return [word, weights]
-  }))
+  const direct = buildDirectNeighbors(words, tagTable, teacher, written, visualWords, options)
 
   const queries: TrainingQuery[] = words.map((word) => {
     const weights = new Map(direct.get(word))
-    if (options.secondHopWeight > 0) {
-      for (const [middle, first] of direct.get(word)!) {
-        for (const [related, second] of direct.get(middle) ?? []) {
-          if (related !== word)
-            addWeight(weights, related, options.secondHopWeight * first * second)
-        }
-      }
-    }
+    expandSecondHop(word, direct, weights, written, options)
     if (inVocabulary.has(word))
       weights.set(word, Math.max(1, ...weights.values()))
     return {
       text: word,
-      weight: Math.sqrt(1 + (groupCount.get(word) ?? 0)),
+      weight: Math.sqrt(1 + (groupCount.get(word) ?? 0) + (visualWords.get(word)?.length ?? 0)),
       targets: toTargets(weights, index),
     }
   })
-  const phrases = phraseTargets(inVocabulary)
-  if (options.claudeWeight > 0) {
-    for (const [phrase, targets] of written.phrases) {
-      for (const [target, weight] of targets)
-        addPair(phrases, phrase, target, options.claudeWeight * weight)
-    }
-  }
-  for (const [phrase, weights] of phrases) {
-    const best = Math.max(...weights.values())
-    const scaled = new Map([...weights].map(([word, weight]) => [word, weight / best]))
-    if (scaled.size > 0) {
-      queries.push({
-        text: phrase,
-        weight: Math.sqrt(best),
-        targets: toTargets(scaled, index),
-      })
-    }
-  }
+  queries.push(...buildPhraseQueries(inVocabulary, index, written, visual, options))
   return {
     vocabulary,
     queries: queries.filter(query => query.targets.length > 0),
