@@ -41,7 +41,7 @@ def predict(
     rows, offsets, owner = data.encode([split_query(query) or ["a"] for query in queries])
     with torch.no_grad():
         scores = (
-            model(rows.to(device), offsets.to(device), owner.to(device), len(queries)) / model.log_scale.exp()
+            model(rows.to(device), offsets.to(device), owner.to(device), len(queries)) / model.scale()
         )
     best = scores.topk(limit, dim=-1)
     return [
@@ -92,6 +92,10 @@ def main() -> None:
     parser.add_argument("--typo", type=float, default=0.4, help="share of single words that are misspelled")
     parser.add_argument("--batch", type=int, default=1024)
     parser.add_argument("--lr", type=float, default=6e-3)
+    parser.add_argument("--max-scale", type=float, default=23.0, help="upper cap on cosine logit scale")
+    parser.add_argument(
+        "--swa-steps", type=int, default=1500, help="average checkpoints over the last N steps (0 disables)"
+    )
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument(
         "--bits", type=int, default=6, choices=[6, 32], help="bits per weight of the two tables"
@@ -104,7 +108,7 @@ def main() -> None:
     torch.manual_seed(args.seed)
     device = pick_device()
     data = TrainingData(args.targets, args.rows, args.seed)
-    model = IconWordModel(args.rows, len(data.vocabulary), args.dim, args.hidden).to(device)
+    model = IconWordModel(args.rows, len(data.vocabulary), args.dim, args.hidden, args.max_scale).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     warmup = 500
     schedule = torch.optim.lr_scheduler.LambdaLR(
@@ -118,6 +122,9 @@ def main() -> None:
 
     started = time.time()
     running = 0.0
+    swa_sum: dict[str, torch.Tensor] | None = None
+    swa_count = 0
+    swa_start = args.steps - args.swa_steps
     for step in range(1, args.steps + 1):
         model.quantize = args.bits == 6 and step > args.steps - args.qat_steps
         batch = data.sample(args.batch, args.prefix, args.typo)
@@ -132,10 +139,25 @@ def main() -> None:
         optimizer.step()
         schedule.step()
         running += loss.item()
+        if args.swa_steps > 0 and step >= swa_start and step % 100 == 0:
+            if swa_sum is None:
+                swa_sum = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            else:
+                for k, v in model.state_dict().items():
+                    swa_sum[k] += v.detach()
+            swa_count += 1
         if step % 500 == 0:
             rate = step / (time.time() - started)
-            print(f"step {step:6d}  loss {running / 500:.4f}  {rate:.1f} steps/s", flush=True)
+            scale = model.scale().item()
+            print(
+                f"step {step:6d}  loss {running / 500:.4f}  scale {scale:.2f}  {rate:.1f} steps/s",
+                flush=True,
+            )
             running = 0.0
+
+    if swa_sum is not None and swa_count > 1:
+        model.load_state_dict({k: v / swa_count for k, v in swa_sum.items()})
+        print(f"averaged {swa_count} SWA checkpoints over the last {args.swa_steps} steps", flush=True)
 
     model.eval()
     export(model, data, args, device)

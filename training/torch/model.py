@@ -1,5 +1,7 @@
 """The model: a gated bag of hashed word features, a small residual layer, and a word table."""
 
+import math
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -17,7 +19,7 @@ class IconWordModel(nn.Module):
     The score of a target word is the cosine between that result and the row of the word.
     """
 
-    def __init__(self, rows: int, words: int, dim: int, hidden: int):
+    def __init__(self, rows: int, words: int, dim: int, hidden: int, max_scale: float = 23.0):
         super().__init__()
         self.features = nn.Embedding(rows, dim)
         self.feature_gate = nn.Parameter(torch.zeros(rows))
@@ -26,12 +28,17 @@ class IconWordModel(nn.Module):
         self.fc1 = nn.Linear(dim, hidden)
         self.fc2 = nn.Linear(hidden, dim)
         self.words = nn.Parameter(torch.randn(words, dim) * 0.1)
-        self.log_scale = nn.Parameter(torch.tensor(3.0))
+        self.log_scale = nn.Parameter(torch.tensor(min(3.0, math.log(max_scale))))
+        self.max_log_scale = math.log(max_scale)
         self.quantize = False
         """Round the two large tables to their 6-bit storage format in the forward pass."""
         nn.init.normal_(self.features.weight, std=0.1)
         nn.init.zeros_(self.fc2.weight)
         nn.init.zeros_(self.fc2.bias)
+
+    def scale(self) -> torch.Tensor:
+        """Cosine logit temperature, capped so training cannot compress raw cosines below minScore."""
+        return self.log_scale.clamp(max=self.max_log_scale).exp()
 
     def encode(
         self, rows: torch.Tensor, offsets: torch.Tensor, word_query: torch.Tensor, queries: int
@@ -65,4 +72,4 @@ class IconWordModel(nn.Module):
         """Return the scaled cosine of each query with each word of the word list."""
         words = quantize_words(self.words) if self.quantize else self.words
         units = self.encode(rows, offsets, word_query, queries)
-        return self.log_scale.exp() * units @ F.normalize(words, dim=-1).T
+        return self.scale() * units @ F.normalize(words, dim=-1).T
