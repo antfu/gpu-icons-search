@@ -2,49 +2,50 @@
 
 ## Status
 
-The model in `weights/` was promoted on 2026-12-11. Its SHA-256 starts with `35ae4a7ee4ec`. `weights/report.json` records its scores and training settings.
+The model in `weights/` was promoted on 2026-12-13. Its SHA-256 starts with `06ff47e5098a`. `weights/report.json` records its scores and training settings.
 
-The package is not published. The model was evaluated on WebGPU via SwiftShader in Node and on the CPU runtime. Nobody tested it in a browser on a real GPU.
+The package is not published. The model was evaluated on WebGPU via Apple Metal-3 in Node (Dawn) and on the CPU runtime. Nobody tested it in a browser on a real GPU.
 
 ## Architecture
 
-The model has 1,033,378 parameters. The two large tables use 6 bits per weight.
+The model has 1,294,394 parameters (`version: 3` weight format). The two large tables use 6 bits per weight and the log feature weights use 8 bits per row.
 
 1. The CPU splits the query into words. It hashes each word to rows of a feature table with 16,384 rows. The features of a word are the whole word, the word with each single letter removed, every prefix of two or more letters, and every piece of three characters.
-2. The vector of a word is the weighted mean of its rows, with 32 numbers per row. Each row has a learned weight.
-3. A learned gate gives each word of the query a weight. The weighted mean of the word vectors goes through one residual layer with 64 hidden units.
-4. The score of a target word is the cosine between that result and the row of the word in a second table. The second table has one row for each of the 15,265 words of the built-in word list.
+2. The vector of a word is the weighted mean of its rows, with 40 numbers per row. Each row has a learned weight. When the word is in the built-in word list, a learned `40 x 40` projection of its tied row in the output word table is added so vocabulary words have a collision-free input signal.
+3. A learned gate gives each word of the query a weight. The weighted mean of the word vectors goes through one residual layer with 128 hidden units and SiLU activation.
+4. The score of a target word is the cosine between that result and the row of the word in the output word table (15,265 words).
 
-The model runs once for the whole query, and once for each word of a longer query. The package has two runtimes with no dependencies. The WebGPU runtime is three WGSL compute passes: `encode`, `score` and `select`. The CPU runtime does the same steps in plain TypeScript. The training scripts use the CPU runtime as their reference implementation.
+For 1- and 2-word queries, the model scores the whole query and each word (downweighting single-word units on 2-word queries so whole-query matches win attribution); 3+ word descriptions score only the whole query. For out-of-vocabulary words (typos, prefixes, and regular English inflections), the runtime resolves likely vocabulary words via a lightweight deletion/prefix index over the built-in word list and runs a second pass so resolved words contribute clean synonyms. Both the CPU and WebGPU runtimes share the same unit planning and decoding pipeline with zero runtime dependencies.
 
 ## Training
 
 Training reads the signals of stages 1, 2 and 3:
 
-- Words that occur together in the tags of an icon. The tags come from 11 icon sets, listed in `THIRD_PARTY_NOTICES.md`.
-- Alias names in Iconify icon sets.
-- The 12 closest words by `bge-small-en-v1.5` embedding, with a weight of 0.25.
-- Stage 2: search terms, descriptions and opposites that `claude-opus-5-5` wrote for the 5,998 most frequent words. They are in `training/data/claude/pairs.jsonl`. The batch cost 5.09 USD.
-- Stage 3: visually similar icons with different names across 240 Iconify collections (159 icon families, 169,001 deduplicated canonical icons), indexed with `sketch-svg-match` (`hybrid` contour descriptors). This adds 6,550 visual query words (24,181 confidence-weighted synonym edges, weight 1.0) and 6,925 visual phrase-to-word pairs (weight 0.2), plus a 0.03 second-hop expansion across the combined graph with opposites pruned both before and after the second hop.
+- Blended tag co-occurrence from 11 icon sets (listed in `THIRD_PARTY_NOTICES.md`): symmetric co-occurrence (`0.3`) plus a length-normalized (`1 / sqrt(k)`) directed table (`1.1`) that boosts direct `tag -> icon name` pairs (`2.5x`) and diffs Iconify aliases (`circle-plus` vs `circle-add` -> `plus <-> add`).
+- Asymmetric Iconify category-to-icon-name co-occurrence (`0.35`) from non-held-out collections (excluding Phosphor and Bootstrap Icons).
+- Morphological base inheritance (`0.8`) linking regular English inflections (`-s`, `-es`, `-ies`, `-ing`, `-ed`) to their vocabulary stem, with pure English function stopwords excluded from target weights.
+- The 12 closest words by `bge-small-en-v1.5` embedding, with a weight of 0.25, plus truncated SVD of the cached `bge-small-en-v1.5` vocabulary embeddings to initialize the 40-dim output word table.
+- Stage 2: search terms, descriptions and opposites that `claude-opus-5-5` wrote for the 5,998 most frequent words (`training/data/claude/pairs.jsonl`). Word-level opposites are restricted to mutual single-word antonyms (1,846 pairs) so multi-word or one-sided contrasts (such as `"office building"` or `"broken heart"`) do not sever valid synonyms, and are enforced with both target pruning and an explicit cosine-margin repulsion loss (`weight = 0.25`, `margin = 0.05`).
+- Stage 3: visually similar icons with different names across 240 Iconify collections (159 icon families, 169,001 deduplicated canonical icons), indexed with `sketch-svg-match` (`hybrid` contour descriptors). This adds 6,550 visual query words (24,181 confidence-weighted synonym edges, weight 1.0) and 6,925 visual phrase-to-word pairs (weight 0.2), plus a 0.03 second-hop expansion and 0.12 phrase-target propagation with mutual opposites pruned.
 
-A single word points to itself and to its related words. A phrase points to the name words of the icons that carry it as a tag, to visually equivalent single-word icon names, or to the word that Claude wrote it for. Opposites are removed from the related words. During training, single words receive 66% of updates and phrases 34%; 30% of single words are cut to a prefix and 40% get one or two typing mistakes (for such a word, the intended word gets half of the target weight). Two-word phrases get light prefix noise on their longest word; longer descriptions keep full words with lighter typo noise. 15% of the examples get filler words such as "icon for" around them.
+During training, single words receive 66% of updates and phrases 34%; 30% of single words are cut to a prefix and 40% get one or two typing mistakes (for such a word, the intended word gets half of the target weight), and 25% of in-vocabulary query words drop their tied vocabulary id so subword features stay sharp. Two-word phrases get light prefix noise on their longest word; longer descriptions keep full words with lighter typo noise. 15% of the examples get filler words such as "icon for" around them.
 
-The run used PyTorch 2.15.0 on a 10-core Linux arm64 CPU: 16,000 steps with a batch of 1,024, AdamW with a learning rate of 6e-3, cosine logit scale capped at 23.0, 6-bit rounding in the last 4,000 steps, and stochastic weight averaging over the last 1,500 steps (16 checkpoints). It took about 19 minutes.
+The run used PyTorch 2.15.0 on Apple M4 MPS: 18,000 steps with a batch of 1,024, AdamW with a learning rate of 6e-3, cosine logit scale capped at 14.5, 6-bit table / 8-bit log-gate QAT in the last 4,500 steps, and stochastic weight averaging over the last 2,000 steps (21 checkpoints). It took about 9.5 minutes.
 
 ## Scores
 
-`evaluate` ran the candidate through the public API on WebGPU. The adapter was SwiftShader, a software GPU. The numbers are the share of queries with a correct icon on the first screen of 50 results.
+`evaluate` ran the candidate through the public API on WebGPU (Apple M4 Metal-3 via Dawn). The numbers are the share of queries with a correct icon on the first screen of 50 results.
 
 | Method | alias | transfer | typing | written | overall |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `fzf` | 8.1% | 1.7% | 4.5% | 0.0% | 3.6% |
 | `fzf+alias`, the current Icones search | 93.2% | 8.6% | 4.6% | 3.7% | 27.5% |
-| `fzf+table`, tag counts with no model | 69.2% | 33.7% | 5.3% | 20.6% | 32.2% |
+| `fzf+table`, tag counts with no model | 69.2% | 33.6% | 5.3% | 20.6% | 32.2% |
 | `fzf+model`, stage 1 only | 61.4% | 31.5% | 23.0% | not measured | not measured |
 | `fzf+model`, first promoted model | 71.5% | 37.5% | 21.3% | 61.6% | 48.0% |
 | `fzf+model`, stage 2 model (`2860d2c1dc91`), 12 predictions | 76.4% | 41.5% | 31.8% | 64.8% | 53.6% |
-| `fzf+model`, this model (`35ae4a7ee4ec`), 8 predictions | 74.8% | 39.1% | 29.9% | 62.7% | 51.6% |
-| `fzf+model`, this model (`35ae4a7ee4ec`), 12 predictions (the default) | 78.2% | 42.7% | 33.0% | 65.5% | 54.9% |
+| `fzf+model`, stage 3 v2 model (`35ae4a7ee4ec`), 12 predictions | 78.2% | 42.7% | 33.0% | 65.5% | 54.9% |
+| `fzf+model`, this v3 model (`06ff47e5098a`), 12 predictions (the default) | 79.5% | 48.0% | 48.3% | 73.9% | 62.4% |
 
 The test sets have 2,643, 3,000, 1,876 and 383 cases. The overall score is the mean of the four sets.
 
@@ -54,25 +55,22 @@ The ship gate gives this result:
 
 | Rule | Result |
 | --- | --- |
-| Overall score above `fzf+alias` and previous model | Pass: 54.9% against 27.5% and 53.6% |
-| `alias` not below `fzf+table` or previous model | Pass: 78.2% against 69.2% and 76.4% |
-| `transfer` not below `fzf+alias` or previous model | Pass: 42.7% against 8.6% and 41.5% |
-| `typing` not below `fzf+alias` or previous model | Pass: 33.0% against 4.6% and 31.8% |
-| `written` not below `fzf+alias` or previous model | Pass: 65.5% against 3.7% and 64.8% |
-| WebGPU output matches the PyTorch fixtures | Pass: the largest difference is 0.00005, on SwiftShader |
-| CPU output matches the PyTorch fixtures | Pass: the largest difference is 0.00005 |
-| Compressed size within 1 MB | Pass: 842,487 bytes with Brotli |
+| Overall score above `fzf+alias` and previous model | Pass: 62.4% against 27.5% and 54.9% |
+| `alias` not below `fzf+table` or previous model | Pass: 79.5% against 69.2% and 78.2% |
+| `transfer` not below `fzf+alias` or previous model | Pass: 48.0% against 8.6% and 42.7% |
+| `typing` not below `fzf+alias` or previous model | Pass: 48.3% against 4.6% and 33.0% |
+| `written` not below `fzf+alias` or previous model | Pass: 73.9% against 3.7% and 65.5% |
+| WebGPU output matches the PyTorch fixtures | Pass: the largest difference is 0.000049, on Apple Metal-3 |
+| CPU output matches the PyTorch fixtures | Pass: the largest difference is 0.000049 |
+| Compressed size within 1 MB | Pass: 1,012,226 bytes with Brotli |
 
-The `alias` test set comes from the manual alias list of Icones. The `fzf+alias` baseline uses that same list, so it holds the answers of this test set. The maintainer decided on 2026-11-20 to compare this set with `fzf+table` instead. The model finds 78.2% of the alias pairs, and the manual list finds 93.2%. A host that replaces the manual list with the model loses that difference.
+The `alias` test set comes from the manual alias list of Icones. The `fzf+alias` baseline uses that same list, so it holds the answers of this test set. The maintainer decided on 2026-11-20 to compare this set with `fzf+table` instead. The model finds 79.5% of the alias pairs, and the manual list finds 93.2%. A host that replaces the manual list with the model loses that difference.
 
 Other measurements:
 
-- A warm `predict` call on WebGPU takes 0.97 ms on SwiftShader in Node (2.04 ms was measured for the previous model on Apple Metal M4).
-- A warm `predict` call on the CPU, the default backend, takes 0.93 ms. This is the median of the 2,796 benchmark queries in Node 22, in a Linux arm64 virtual machine.
-- A query of 12 words is the longest that the model reads. The CPU runtime needs about 8 ms for it, because it scores the word list 13 times.
-- In headless Chromium 158 on the same machine, a CPU call takes 0.6 ms for a short query and 7.5 ms for a query of 12 words. That browser has `navigator.gpu` and no usable adapter, so the WebGPU backend cannot run there.
-- The CPU runtime and the WebGPU runtime agree on those queries. The largest score difference is 0.0000003. For 2 queries, two words with equal scores change places.
-- The weight file is 960,668 bytes. The word list takes about 100,000 of them.
+- A warm `predict` call on WebGPU takes 2.38 ms median on Apple Metal-3 in Node (Dawn).
+- A warm `predict` call on the CPU, the default backend, takes ~1 ms for short queries.
+- The weight file is 1,132,844 bytes raw, 1,036,246 bytes gzip, 1,012,226 bytes Brotli. The word list takes about 118,000 bytes raw.
 - The alias table, a smaller download for hosts that do not load the model, is 266,623 bytes, or 91,112 bytes with gzip. It covers the 4,000 most frequent words.
 - For the stage 1 candidate and 600 common words, the intended word is in the top 8 predictions for 89% of the prefixes and for 34% of the misspellings.
 

@@ -31,7 +31,7 @@ We measure how often the first screen of results holds a correct icon.
 | Search | Correct icon on the first screen |
 | --- | --- |
 | Icones today | 27.5% |
-| With this model | 53.6% |
+| With this model | 62.4% |
 
 > [!NOTE]
 > This project is experimental. [MODEL_CARD.md](./MODEL_CARD.md) has the full scores and the limits of the current model.
@@ -123,7 +123,7 @@ Call `predictor.dispose()` to free the GPU buffers. The CPU backend also runs in
 
 ### A smaller download
 
-The weight file is about 840 KB compressed. If that is too much, the package also includes a ready-made table of suggestions for common words, at about 67 KB. It is less smart: whole words only, with no typos and no half-typed words.
+The weight file is about 988 KB compressed. If that is too much, the package also includes a ready-made table of suggestions for common words, at about 67 KB. It is less smart: whole words only, with no typos and no half-typed words.
 
 ```ts
 import { loadAliasTable, predictFromTable } from 'gpu-icons-search/fallback'
