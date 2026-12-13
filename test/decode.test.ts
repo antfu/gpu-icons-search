@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { decodePredictions, queryUnits } from '../src/decode'
+import { applyExpansion, buildExpansion, decodePredictions, predictUnits, queryUnits, scaleUnitScores, VocabularyIndex } from '../src/decode'
 
 describe('queryUnits', () => {
   it('returns one unit for one word', () => {
@@ -95,5 +95,57 @@ describe('decodePredictions', () => {
         kind: 'related',
       },
     ])
+  })
+
+  it('keeps only the whole unit for 3+ word descriptions and downweights 2-word single units', () => {
+    expect(predictUnits(['icon', 'for', 'removing', 'items'])).toEqual([
+      {
+        words: ['icon', 'for', 'removing', 'items'],
+        from: 'icon for removing items',
+      },
+    ])
+    const scaled = scaleUnitScores(['cursor', 'favorite'], [
+      { unit: 0, word: 'pointer', score: 0.8 },
+      { unit: 1, word: 'star', score: 0.8 },
+    ])
+    expect(scaled[0]!.score).toBe(0.8)
+    expect(scaled[1]!.score).toBeCloseTo(0.6, 5)
+  })
+
+  it('resolves OOV typos, prefixes and inflections and preserves expanded corrections', () => {
+    const vocab = new VocabularyIndex([
+      'calendar',
+      'marker',
+      'winter',
+      'date',
+      'pin',
+      'snow',
+    ])
+    expect(vocab.resolve('markers', [], 2).map(([word]) => word)).toContain('marker')
+    expect(vocab.resolve('calandar', [], 2).map(([word]) => word)).toContain('calendar')
+    expect(vocab.resolve('wint', [], 2).map(([word]) => word)).toContain('winter')
+
+    const units = predictUnits(['calandar'])
+    const initial = [
+      { unit: 0, word: 'calendar', score: 0.6 },
+    ]
+    const plan = buildExpansion(['calandar'], units, initial, vocab)
+    expect(plan.extraUnits[0]).toEqual({
+      words: ['calendar'],
+      from: 'calandar',
+      expanded: true,
+    })
+    const extra = applyExpansion(units.length, [
+      { unit: 0, word: 'date', score: 0.8 },
+    ], plan)
+    const predictions = decodePredictions([
+      ...units,
+      ...plan.extraUnits,
+    ], [
+      ...initial,
+      ...extra,
+    ], 8, 0.3)
+    expect(predictions[0]).toMatchObject({ word: 'calendar', kind: 'correction', from: 'calandar' })
+    expect(predictions[1]).toMatchObject({ word: 'date', kind: 'related', from: 'calandar' })
   })
 })
