@@ -10,12 +10,15 @@ import { TOP_WORDS } from './shader'
 export class CpuModel {
   private readonly topIndex = new Uint32Array(TOP_WORDS)
   private readonly topScore = new Float64Array(TOP_WORDS)
+  private readonly vocabIndex: Map<string, number>
 
-  constructor(private readonly weights: ModelWeights) {}
+  constructor(private readonly weights: ModelWeights) {
+    this.vocabIndex = new Map(weights.vocabulary.map((word, index) => [word, index]))
+  }
 
-  /** The vector of one word: the weighted mean of the rows of its features */
+  /** The vector of one word: the weighted mean of its feature rows, plus optional tied word projection */
   private wordVector(word: string): Float32Array {
-    const { dim, rows, features, featureWeight } = this.weights
+    const { dim, rows, features, featureWeight, words, wordProj } = this.weights
     const vector = new Float32Array(dim)
     let total = 0
     for (const row of wordFeatures(word, rows)) {
@@ -26,12 +29,26 @@ export class CpuModel {
     }
     for (let i = 0; i < dim; i++)
       vector[i]! /= total
+    if (wordProj) {
+      const vid = this.vocabIndex.get(word)
+      if (vid !== undefined) {
+        const base = vid * dim
+        for (let i = 0; i < dim; i++) {
+          let sum = 0
+          const projRow = i * dim
+          for (let j = 0; j < dim; j++)
+            sum += wordProj[projRow + j]! * words[base + j]!
+          vector[i]! += sum
+        }
+      }
+    }
     return vector
   }
 
   /** The unit vector of a bag of words: a gated mean of the word vectors, then one residual layer */
   private encode(words: string[]): Float32Array {
-    const { dim, hidden, gateWeight, gateBias, fc1Weight, fc1Bias, fc2Weight, fc2Bias } = this.weights
+    const { dim, hidden, activation, gateWeight, gateBias, fc1Weight, fc1Bias, fc2Weight, fc2Bias } = this.weights
+    const useSilu = activation === 'silu'
     const pooled = new Float32Array(dim)
     let total = 0
     for (const word of words) {
@@ -46,19 +63,21 @@ export class CpuModel {
     }
     for (let i = 0; i < dim; i++)
       pooled[i]! /= total + 1e-6
-    const activation = new Float32Array(hidden)
+    const activationOut = new Float32Array(hidden)
     for (let h = 0; h < hidden; h++) {
       let sum = fc1Bias[h]!
       for (let i = 0; i < dim; i++)
         sum += pooled[i]! * fc1Weight[h * dim + i]!
-      activation[h] = Math.max(sum, 0)
+      activationOut[h] = useSilu
+        ? sum / (1 + Math.exp(-sum))
+        : Math.max(sum, 0)
     }
     const output = new Float32Array(dim)
     let norm = 0
     for (let i = 0; i < dim; i++) {
       let sum = pooled[i]! + fc2Bias[i]!
       for (let h = 0; h < hidden; h++)
-        sum += activation[h]! * fc2Weight[i * hidden + h]!
+        sum += activationOut[h]! * fc2Weight[i * hidden + h]!
       output[i] = sum
       norm += sum * sum
     }

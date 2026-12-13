@@ -1,7 +1,7 @@
 import type { QueryUnit, ScoredWord } from './decode'
 import type { ModelWeights } from './weights'
 import { wordFeatures } from './features'
-import { createShader, INPUT_LAYOUT, MAX_UNITS, paramLayout, SCORE_GROUP, TOP_WORDS } from './shader'
+import { createShader, INPUT_LAYOUT, MAX_UNITS, NO_VOCAB_ID, paramLayout, SCORE_GROUP, TOP_WORDS } from './shader'
 
 /** Bytes of one `Best` entry in the result buffer: a word index and a score */
 const BEST_BYTES = 8
@@ -38,10 +38,18 @@ export class GpuModel {
   private readonly buffers: GPUBuffer[]
   private readonly passes: { pipeline: GPUComputePipeline, group: GPUBindGroup }[]
   private readonly input = new Uint32Array(INPUT_LAYOUT.length)
+  private readonly vocabIndex: Map<string, number>
 
   constructor(private readonly device: GPUDevice, private readonly weights: ModelWeights) {
-    const { dim, hidden, vocabulary } = weights
-    const shape = { dim, hidden, words: vocabulary.length }
+    const { dim, hidden, vocabulary, wordProj, activation } = weights
+    this.vocabIndex = new Map(vocabulary.map((word, index) => [word, index]))
+    const shape = {
+      dim,
+      hidden,
+      words: vocabulary.length,
+      hasWordProj: Boolean(wordProj),
+      activation,
+    }
     const layout = paramLayout(shape)
     const params = new Float32Array(layout.length)
     params.set(weights.gateWeight, layout.gateWeight)
@@ -50,6 +58,8 @@ export class GpuModel {
     params.set(weights.fc1Bias, layout.fc1Bias)
     params.set(weights.fc2Weight, layout.fc2Weight)
     params.set(weights.fc2Bias, layout.fc2Bias)
+    if (wordProj)
+      params.set(wordProj, layout.wordProj)
 
     const storage = USAGE.STORAGE
     const features = this.upload(withRowWeights(weights))
@@ -75,13 +85,16 @@ export class GpuModel {
       code: createShader(shape),
     })
     const input = this.inputBuffer
+    const encodeBindings: [number, GPUBuffer][] = [
+      [0, input],
+      [1, features],
+      [2, paramBuffer],
+      [3, units],
+    ]
+    if (wordProj)
+      encodeBindings.push([9, words])
     this.passes = [
-      this.createPass(module, 'encode', [
-        [0, input],
-        [1, features],
-        [2, paramBuffer],
-        [3, units],
-      ]),
+      this.createPass(module, 'encode', encodeBindings),
       this.createPass(module, 'score', [
         [0, input],
         [4, units],
@@ -128,6 +141,7 @@ export class GpuModel {
       input[INPUT_LAYOUT.unitStart + index] = word
       for (const text of unit.words) {
         input[INPUT_LAYOUT.wordStart + word] = feature
+        input[INPUT_LAYOUT.wordVocab + word] = this.vocabIndex.get(text) ?? NO_VOCAB_ID
         for (const row of wordFeatures(text, this.weights.rows))
           input[INPUT_LAYOUT.featureRows + feature++] = row
         word++
