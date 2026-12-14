@@ -10,12 +10,15 @@ import { TOP_WORDS } from './shader'
 export class CpuModel {
   private readonly topIndex = new Uint32Array(TOP_WORDS)
   private readonly topScore = new Float64Array(TOP_WORDS)
+  private readonly vocabIndex: Map<string, number>
 
-  constructor(private readonly weights: ModelWeights) {}
+  constructor(private readonly weights: ModelWeights) {
+    this.vocabIndex = new Map(weights.vocabulary.map((word, index) => [word, index]))
+  }
 
-  /** The vector of one word: the weighted mean of the rows of its features */
+  /** The vector of one word: weighted mean of its feature rows plus tied word projection */
   private wordVector(word: string): Float32Array {
-    const { dim, rows, features, featureWeight } = this.weights
+    const { dim, rows, features, featureWeight, words, wordProj } = this.weights
     const vector = new Float32Array(dim)
     let total = 0
     for (const row of wordFeatures(word, rows)) {
@@ -26,10 +29,21 @@ export class CpuModel {
     }
     for (let i = 0; i < dim; i++)
       vector[i]! /= total
+    const vid = this.vocabIndex.get(word)
+    if (vid !== undefined) {
+      const base = vid * dim
+      for (let i = 0; i < dim; i++) {
+        let sum = 0
+        const projRow = i * dim
+        for (let j = 0; j < dim; j++)
+          sum += wordProj[projRow + j]! * words[base + j]!
+        vector[i]! += sum
+      }
+    }
     return vector
   }
 
-  /** The unit vector of a bag of words: a gated mean of the word vectors, then one residual layer */
+  /** The unit vector of a bag of words: a gated mean of the word vectors, then one SiLU residual layer */
   private encode(words: string[]): Float32Array {
     const { dim, hidden, gateWeight, gateBias, fc1Weight, fc1Bias, fc2Weight, fc2Bias } = this.weights
     const pooled = new Float32Array(dim)
@@ -51,7 +65,7 @@ export class CpuModel {
       let sum = fc1Bias[h]!
       for (let i = 0; i < dim; i++)
         sum += pooled[i]! * fc1Weight[h * dim + i]!
-      activation[h] = Math.max(sum, 0)
+      activation[h] = sum / (1 + Math.exp(-sum))
     }
     const output = new Float32Array(dim)
     let norm = 0

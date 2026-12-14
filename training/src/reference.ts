@@ -3,7 +3,7 @@ import type { Predictor } from './search'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { CpuModel } from '../../src/cpu'
-import { decodePredictions, queryUnits } from '../../src/decode'
+import { applyExpansion, buildExpansion, decodePredictions, predictUnits, scaleUnitScores, VocabularyIndex } from '../../src/decode'
 import { splitQuery } from '../../src/features'
 import { parseWeights } from '../../src/weights'
 
@@ -26,8 +26,23 @@ export interface PredictOptions {
  */
 export function referencePredictor(model: ModelWeights, { limit = 8, minScore = 0.3 }: PredictOptions = {}): Predictor {
   const cpu = new CpuModel(model)
+  const vocabIndex = new VocabularyIndex(model.vocabulary)
   return (query) => {
-    const units = queryUnits(splitQuery(query))
-    return decodePredictions(units, cpu.run(units), limit, minScore)
+    const words = splitQuery(query)
+    const units = predictUnits(words)
+    if (units.length === 0)
+      return []
+    const scored = scaleUnitScores(words, cpu.run(units))
+    const plan = buildExpansion(words, units, scored, vocabIndex)
+    if (plan.extraUnits.length === 0)
+      return decodePredictions(units, scored, limit, minScore)
+    const extra = applyExpansion(units.length, cpu.run(plan.extraUnits), plan)
+    return decodePredictions([
+      ...units,
+      ...plan.extraUnits,
+    ], [
+      ...scored,
+      ...extra,
+    ], limit, minScore)
   }
 }

@@ -1,7 +1,9 @@
 """Training examples: sample queries, add typing noise, and hash them to feature rows."""
 
 import json
+import queue
 import random
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -45,8 +47,11 @@ class Batch:
     rows: torch.Tensor
     offsets: torch.Tensor
     word_query: torch.Tensor
+    word_vocab: torch.Tensor
     target_ids: torch.Tensor
     target_weights: torch.Tensor
+    opp_ids: torch.Tensor
+    opp_mask: torch.Tensor
 
 
 def add_typo(word: str, rng: random.Random) -> str:
@@ -80,27 +85,36 @@ def add_noise(word: str, rng: random.Random, prefix: float, typo: float) -> str:
 class TrainingData:
     """The queries and targets that the TypeScript script `src/targets.ts` wrote."""
 
-    def __init__(self, file: Path, rows: int, seed: int = 0):
+    def __init__(self, file: Path, rows: int, seed: int = 0, phrase_share: float = 0.34):
         data = json.loads(file.read_text())
         self.vocabulary: list[str] = data["vocabulary"]
         self.identity = {word: index for index, word in enumerate(self.vocabulary)}
         self.rows = rows
         self.rng = random.Random(seed)
+        self.np_rng = np.random.default_rng(seed + 1337)
         self.texts = [query["text"].split(" ") for query in data["queries"]]
         width = max(len(query["targets"]) for query in data["queries"])
         self.target_ids = np.zeros((len(self.texts), width), dtype=np.int64)
         self.target_weights = np.zeros((len(self.texts), width), dtype=np.float32)
+        max_opp = max((len(query.get("opposites", ())) for query in data["queries"]), default=0)
+        opp_width = max(1, min(max_opp, 8))
+        self.opp_ids = np.zeros((len(self.texts), opp_width), dtype=np.int64)
+        self.opp_mask = np.zeros((len(self.texts), opp_width), dtype=np.float32)
         for index, query in enumerate(data["queries"]):
             for column, (word, weight) in enumerate(query["targets"]):
                 self.target_ids[index, column] = word
                 self.target_weights[index, column] = weight
+            for column, opp in enumerate(query.get("opposites", ())[:opp_width]):
+                self.opp_ids[index, column] = opp
+                self.opp_mask[index, column] = 1.0
         self.target_weights /= self.target_weights.sum(axis=1, keepdims=True)
         weights = np.array([query["weight"] for query in data["queries"]], dtype=np.float64)
         phrase = np.array([len(text) > 1 for text in self.texts])
         # Phrases are many and each one is rare. Give them a fixed share of the examples.
-        weights[phrase] *= 0.34 / weights[phrase].sum()
-        weights[~phrase] *= 0.66 / weights[~phrase].sum()
+        weights[phrase] *= phrase_share / weights[phrase].sum()
+        weights[~phrase] *= (1.0 - phrase_share) / weights[~phrase].sum()
         self.cumulative = np.cumsum(weights)
+        self._feature_cache: dict[str, tuple[list[int], int]] = {}
 
     def _words(self, index: int, prefix: float, typo: float) -> list[str]:
         """Return the words of one example, with typing noise and filler words."""
@@ -124,20 +138,31 @@ class TrainingData:
             words.append(rng.choice(FILLER_AFTER))
         return words[:MAX_QUERY_WORDS]
 
-    def encode(self, queries: list[list[str]]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Hash the words of each query. Return rows, offsets, and the query of each word."""
+    def encode(
+        self, queries: list[list[str]], word_drop: float = 0.0
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Hash the words of each query. Return rows, offsets, query owner, and vocabulary ids."""
         words = [word for query in queries for word in query]
         owner = [index for index, query in enumerate(queries) for _ in query]
         rows, offsets = word_features(words, self.rows)
-        return torch.from_numpy(rows), torch.from_numpy(offsets), torch.tensor(owner, dtype=torch.int64)
-
-    def sample(self, size: int, prefix: float = 0.25, typo: float = 0.2) -> Batch:
-        picks = np.searchsorted(
-            self.cumulative, np.random.default_rng(self.rng.randrange(1 << 30)).random(size)
+        rng = self.rng
+        identity = self.identity
+        if word_drop > 0.0:
+            vids = [-1 if rng.random() < word_drop else identity.get(word, -1) for word in words]
+        else:
+            vids = [identity.get(word, -1) for word in words]
+        return (
+            torch.from_numpy(rows),
+            torch.from_numpy(offsets),
+            torch.tensor(owner, dtype=torch.int64),
+            torch.tensor(vids, dtype=torch.int64),
         )
+
+    def sample(self, size: int, prefix: float = 0.25, typo: float = 0.2, word_drop: float = 0.0) -> Batch:
+        picks = np.searchsorted(self.cumulative, self.np_rng.random(size))
         picks = np.minimum(picks, len(self.texts) - 1)
         queries = [self._words(int(index), prefix, typo) for index in picks]
-        rows, offsets, owner = self.encode(queries)
+        rows, offsets, owner, word_vocab = self.encode(queries, word_drop=word_drop)
         target_ids = self.target_ids[picks]
         target_weights = self.target_weights[picks].copy()
         for row, (index, words) in enumerate(zip(picks, queries, strict=True)):
@@ -149,4 +174,55 @@ class TrainingData:
                 if len(column):
                     target_weights[row] *= 1 - NOISY_IDENTITY_WEIGHT
                     target_weights[row, column[0]] += NOISY_IDENTITY_WEIGHT
-        return Batch(rows, offsets, owner, torch.from_numpy(target_ids), torch.from_numpy(target_weights))
+        return Batch(
+            rows,
+            offsets,
+            owner,
+            word_vocab,
+            torch.from_numpy(target_ids),
+            torch.from_numpy(target_weights),
+            torch.from_numpy(self.opp_ids[picks]),
+            torch.from_numpy(self.opp_mask[picks]),
+        )
+
+
+class BatchPrefetcher:
+    """Sample batches on a background thread so GPU training does not stall on Python feature hashing."""
+
+    def __init__(
+        self,
+        data: TrainingData,
+        steps: int,
+        batch_size: int,
+        prefix: float,
+        typo: float,
+        word_drop: float,
+        buffer: int = 4,
+    ):
+        self._queue: queue.Queue[Batch | None] = queue.Queue(maxsize=buffer)
+        self._thread = threading.Thread(
+            target=self._run,
+            args=(data, steps, batch_size, prefix, typo, word_drop),
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _run(
+        self,
+        data: TrainingData,
+        steps: int,
+        batch_size: int,
+        prefix: float,
+        typo: float,
+        word_drop: float,
+    ) -> None:
+        for _ in range(steps):
+            self._queue.put(data.sample(batch_size, prefix, typo, word_drop))
+        self._queue.put(None)
+
+    def __iter__(self):
+        while True:
+            item = self._queue.get()
+            if item is None:
+                break
+            yield item

@@ -1,7 +1,7 @@
 import type { Prediction } from './types'
 import type { ModelWeights } from './weights'
 import { CpuModel } from './cpu'
-import { decodePredictions, queryUnits } from './decode'
+import { applyExpansion, buildExpansion, decodePredictions, predictUnits, scaleUnitScores, VocabularyIndex } from './decode'
 import { splitQuery } from './features'
 import { GpuModel } from './runtime'
 import { parseWeights } from './weights'
@@ -98,21 +98,38 @@ export async function createPredictor(options: PredictorOptions = {}): Promise<P
   const model = device
     ? new GpuModel(device, weights)
     : new CpuModel(weights)
+  const vocabIndex = new VocabularyIndex(weights.vocabulary)
   // Calls on the GPU share buffers, so each call waits for the one before it
   let queue: Promise<unknown> = Promise.resolve()
 
   async function predict(query: string, { limit = 12, minScore = 0.3, signal }: PredictOptions = {}): Promise<Prediction[]> {
-    const units = queryUnits(splitQuery(query))
+    const words = splitQuery(query)
+    const units = predictUnits(words)
     const turn = queue.then(async () => {
       signal?.throwIfAborted()
-      return units.length > 0
-        ? model.run(units)
-        : []
+      if (units.length === 0)
+        return { units, scored: [] }
+      const scored = scaleUnitScores(words, await model.run(units))
+      const plan = buildExpansion(words, units, scored, vocabIndex)
+      if (plan.extraUnits.length === 0)
+        return { units, scored }
+      signal?.throwIfAborted()
+      const extra = applyExpansion(units.length, await model.run(plan.extraUnits), plan)
+      return {
+        units: [
+          ...units,
+          ...plan.extraUnits,
+        ],
+        scored: [
+          ...scored,
+          ...extra,
+        ],
+      }
     })
     queue = turn.catch(() => {})
-    const scored = await turn
+    const { units: allUnits, scored } = await turn
     signal?.throwIfAborted()
-    return decodePredictions(units, scored, limit, minScore)
+    return decodePredictions(allUnits, scored, limit, minScore)
   }
 
   return {

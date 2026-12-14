@@ -17,9 +17,9 @@ function floats(values: number[]): number[] {
   ]
 }
 
-/** Build a small weight file in memory, without the tensor named `skip` */
+/** Build a small v3 weight file in memory, without the tensor named `skip` */
 function buildFile(skip?: string): ArrayBuffer {
-  const parts: { name: string, shape: number[], type: string, scale?: number, unit?: boolean, bytes: number[] }[] = [
+  const parts: { name: string, shape: number[], type: string, scale?: number, unit?: boolean, exp?: boolean, bytes: number[] }[] = [
     {
       name: 'features',
       shape: [2, 2],
@@ -30,8 +30,10 @@ function buildFile(skip?: string): ArrayBuffer {
     {
       name: 'featureWeight',
       shape: [2],
-      type: 'f32',
-      bytes: floats([1, 0.5]),
+      type: 'q8',
+      scale: 0.5,
+      exp: true,
+      bytes: [128, 130],
     },
     {
       name: 'words',
@@ -40,6 +42,12 @@ function buildFile(skip?: string): ArrayBuffer {
       scale: 1,
       unit: true,
       bytes: pack6([3, 4, 0, -5]),
+    },
+    {
+      name: 'wordProj',
+      shape: [2, 2],
+      type: 'f32',
+      bytes: floats([1, 0, 0, 1]),
     },
     {
       name: 'gateWeight',
@@ -90,7 +98,7 @@ function buildFile(skip?: string): ArrayBuffer {
     ...new TextEncoder().encode('home\nhouse'),
   ]
   const header = {
-    version: 2,
+    version: 3,
     rows: 2,
     dim: 2,
     hidden: 1,
@@ -108,11 +116,14 @@ function buildFile(skip?: string): ArrayBuffer {
 }
 
 describe('parseWeights', () => {
-  it('reads 6-bit and float tensors and the word list', () => {
+  it('reads 6-bit, 8-bit log and float tensors and the word list', () => {
     const weights = parseWeights(buildFile())
     expect(weights.vocabulary).toEqual(['home', 'house'])
     expect([...weights.features]).toEqual([-15.5, 0, 0.5, 15.5])
+    expect(weights.featureWeight[0]).toBeCloseTo(1, 5)
+    expect(weights.featureWeight[1]).toBeCloseTo(Math.E, 5)
     expect([...weights.words].map(value => Number(value.toFixed(4)))).toEqual([0.6, 0.8, 0, -1])
+    expect([...weights.wordProj]).toEqual([1, 0, 0, 1])
     expect([...weights.fc2Weight]).toEqual([7, 8])
     expect(weights).toMatchObject({ rows: 2, dim: 2, hidden: 1 })
   })

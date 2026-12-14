@@ -8,6 +8,8 @@
 type TensorType
   /** Little-endian float32 */
   = | 'f32'
+  /** Signed 8-bit integers, one value per byte. The value is `(byte - 128) * scale`. */
+    | 'q8'
   /** Signed 6-bit integers, four values in three bytes. The value is the integer times `scale`. */
     | 'q6'
 
@@ -15,16 +17,18 @@ interface TensorHeader {
   name: string
   shape: number[]
   type: TensorType
-  /** Multiplier of a `q6` tensor */
+  /** Multiplier of a quantized tensor */
   scale?: number
   /** Each row of the tensor gets unit length after loading */
   unit?: boolean
+  /** Apply `Math.exp` to each value after unpacking (for log-space weights) */
+  exp?: boolean
   /** Byte offset in the payload */
   offset: number
 }
 
 interface WeightsHeader {
-  version: 2
+  version: 3
   /** Rows of the feature table, a power of two */
   rows: number
   /** Length of a word vector */
@@ -48,6 +52,8 @@ export interface ModelWeights {
   featureWeight: Float32Array
   /** `vocabulary.length` x `dim`, unit rows */
   words: Float32Array
+  /** `dim` x `dim` input projection from tied `words` rows */
+  wordProj: Float32Array
   gateWeight: Float32Array
   gateBias: Float32Array
   /** `hidden` x `dim` */
@@ -62,6 +68,7 @@ const TENSOR_NAMES = [
   'features',
   'featureWeight',
   'words',
+  'wordProj',
   'gateWeight',
   'gateBias',
   'fc1Weight',
@@ -69,6 +76,14 @@ const TENSOR_NAMES = [
   'fc2Weight',
   'fc2Bias',
 ] as const
+
+/** Unpack signed 8-bit integers, offset by 128. */
+function unpack8(bytes: Uint8Array, count: number, scale: number): Float32Array {
+  const values = new Float32Array(count)
+  for (let i = 0; i < count; i++)
+    values[i] = (bytes[i]! - 128) * scale
+  return values
+}
 
 /** Unpack signed 6-bit integers. Four values share three bytes, lowest bits first. */
 function unpack6(bytes: Uint8Array, count: number, scale: number): Float32Array {
@@ -94,13 +109,21 @@ function normalizeRows(values: Float32Array, width: number): void {
 
 function readTensor(payload: Uint8Array, tensor: TensorHeader): Float32Array {
   const count = tensor.shape.reduce((a, b) => a * b, 1)
+  const scale = tensor.scale ?? 1
   let values: Float32Array
   if (tensor.type === 'q6') {
-    values = unpack6(payload.subarray(tensor.offset), count, tensor.scale ?? 1)
+    values = unpack6(payload.subarray(tensor.offset), count, scale)
+  }
+  else if (tensor.type === 'q8') {
+    values = unpack8(payload.subarray(tensor.offset), count, scale)
   }
   else {
     // Copy, because the source may not be aligned to 4 bytes
     values = new Float32Array(payload.slice(tensor.offset, tensor.offset + count * 4).buffer)
+  }
+  if (tensor.exp) {
+    for (let i = 0; i < values.length; i++)
+      values[i] = Math.exp(values[i]!)
   }
   if (tensor.unit)
     normalizeRows(values, tensor.shape.at(-1)!)
@@ -112,7 +135,7 @@ export function parseWeights(file: ArrayBuffer): ModelWeights {
   const view = new DataView(file)
   const headerLength = view.getUint32(0, true)
   const header = JSON.parse(new TextDecoder().decode(new Uint8Array(file, 4, headerLength))) as WeightsHeader
-  if (header.version !== 2)
+  if (header.version !== 3)
     throw new Error(`Unsupported weight file version ${String(header.version)}`)
   const payload = new Uint8Array(file, Math.ceil((4 + headerLength) / 4) * 4)
   const tensors = new Map(header.tensors.map(tensor => [
@@ -133,6 +156,7 @@ export function parseWeights(file: ArrayBuffer): ModelWeights {
     features: tensor('features'),
     featureWeight: tensor('featureWeight'),
     words: tensor('words'),
+    wordProj: tensor('wordProj'),
     gateWeight: tensor('gateWeight'),
     gateBias: tensor('gateBias'),
     fc1Weight: tensor('fc1Weight'),
