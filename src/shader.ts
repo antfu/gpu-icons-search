@@ -1,4 +1,3 @@
-import type { Activation } from './weights'
 import { MAX_QUERY_WORDS, MAX_WORD_FEATURES } from './features'
 
 /** A query has one unit for the whole text and one per word */
@@ -35,14 +34,10 @@ export interface ShaderShape {
   hidden: number
   /** Number of words in the built-in word list */
   words: number
-  /** Whether the model uses a tied `wordProj` input projection */
-  hasWordProj?: boolean
-  /** Hidden activation function */
-  activation?: Activation
 }
 
 /** Offsets of the small tensors in the `params` buffer, in floats */
-export function paramLayout({ dim, hidden, hasWordProj }: ShaderShape): Record<'gateWeight' | 'gateBias' | 'fc1Weight' | 'fc1Bias' | 'fc2Weight' | 'fc2Bias' | 'wordProj' | 'length', number> {
+export function paramLayout({ dim, hidden }: ShaderShape): Record<'gateWeight' | 'gateBias' | 'fc1Weight' | 'fc1Bias' | 'fc2Weight' | 'fc2Bias' | 'wordProj' | 'length', number> {
   const gateBias = dim
   const fc1Weight = gateBias + 1
   const fc1Bias = fc1Weight + hidden * dim
@@ -57,42 +52,19 @@ export function paramLayout({ dim, hidden, hasWordProj }: ShaderShape): Record<'
     fc2Weight,
     fc2Bias,
     wordProj,
-    length: wordProj + (hasWordProj
-      ? dim * dim
-      : 0),
+    length: wordProj + dim * dim,
   }
 }
 
 /**
  * WGSL source of the three compute passes, specialized for one model shape.
  *
- * - `encode`: one invocation per unit turns feature rows into a unit vector.
+ * - `encode`: one invocation per unit turns feature rows and tied word rows into a unit vector.
  * - `score`: one invocation per unit and word computes a cosine.
  * - `select`: one invocation per unit keeps the words with the highest cosines.
  */
 export function createShader(shape: ShaderShape): string {
   const params = paramLayout(shape)
-  const wordProjBinding = shape.hasWordProj
-    ? '@group(0) @binding(9) var<storage, read> vocabWords: array<f32>;'
-    : ''
-  const wordProjBlock = shape.hasWordProj
-    ? `
-    let vid = input[WORD_VOCAB + word];
-    if (vid < WORDS) {
-      let base = vid * DIM;
-      for (var i = 0u; i < DIM; i++) {
-        var proj = 0.0;
-        let rowStart = WORD_PROJ + i * DIM;
-        for (var j = 0u; j < DIM; j++) {
-          proj += params[rowStart + j] * vocabWords[base + j];
-        }
-        vector[i] += proj;
-      }
-    }`
-    : ''
-  const hiddenAct = shape.activation === 'silu'
-    ? 'sum / (1.0 + exp(-sum))'
-    : 'max(sum, 0.0)'
   return /* wgsl */`
 const DIM = ${shape.dim}u;
 const HIDDEN = ${shape.hidden}u;
@@ -118,7 +90,7 @@ struct Best {
 @group(0) @binding(1) var<storage, read> features: array<f32>;
 @group(0) @binding(2) var<storage, read> params: array<f32>;
 @group(0) @binding(3) var<storage, read_write> unitsOut: array<f32>;
-${wordProjBinding}
+@group(0) @binding(9) var<storage, read> vocabWords: array<f32>;
 
 @compute @workgroup_size(1)
 fn encode(@builtin(global_invocation_id) id: vec3u) {
@@ -146,7 +118,19 @@ fn encode(@builtin(global_invocation_id) id: vec3u) {
     let scale = 1.0 / weightSum;
     for (var i = 0u; i < DIM; i++) {
       vector[i] *= scale;
-    }${wordProjBlock}
+    }
+    let vid = input[WORD_VOCAB + word];
+    if (vid < WORDS) {
+      let base = vid * DIM;
+      for (var i = 0u; i < DIM; i++) {
+        var proj = 0.0;
+        let rowStart = WORD_PROJ + i * DIM;
+        for (var j = 0u; j < DIM; j++) {
+          proj += params[rowStart + j] * vocabWords[base + j];
+        }
+        vector[i] += proj;
+      }
+    }
     var gate = params[GATE_BIAS];
     for (var i = 0u; i < DIM; i++) {
       gate += vector[i] * params[i];
@@ -166,7 +150,7 @@ fn encode(@builtin(global_invocation_id) id: vec3u) {
     for (var i = 0u; i < DIM; i++) {
       sum += pooled[i] * params[FC1_WEIGHT + h * DIM + i];
     }
-    hidden[h] = ${hiddenAct};
+    hidden[h] = sum / (1.0 + exp(-sum));
   }
   var output: array<f32, DIM>;
   var norm = 0.0;

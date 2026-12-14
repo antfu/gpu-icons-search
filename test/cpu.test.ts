@@ -6,7 +6,7 @@ import { createPredictor } from '../src/index'
 
 /**
  * A model that is small enough to compute by hand.
- * Every feature row is the same, so the vector of every word is `[3, 4]`.
+ * Every feature row is the same, so the hashed feature vector of every word is `[3, 4]`.
  */
 function tinyModel(): ModelWeights {
   return {
@@ -17,6 +17,7 @@ function tinyModel(): ModelWeights {
     features: new Float32Array([3, 4, 3, 4, 3, 4, 3, 4]),
     featureWeight: new Float32Array([1, 2, 3, 4]),
     words: new Float32Array([1, 0, 0, 1, 0.6, 0.8]),
+    wordProj: new Float32Array([2, 0, 0, 2]),
     gateWeight: new Float32Array([0, 0]),
     gateBias: new Float32Array([0]),
     fc1Weight: new Float32Array([1, 0]),
@@ -27,56 +28,35 @@ function tinyModel(): ModelWeights {
 }
 
 describe('cpu model', () => {
-  it('computes the cosines of a small model', () => {
+  it('computes cosines for OOV words and in-vocabulary words with tied wordProj and SiLU', () => {
     const scored = new CpuModel(tinyModel()).run([
-      {
-        words: ['any'],
-        from: 'any',
-      },
-      {
-        words: ['any', 'other'],
-        from: 'any other',
-      },
-    ])
-    // The hidden unit is 3 - 1 = 2, so the output is [3 + 2, 4 - 2 + 1] = [5, 3]
-    const length = Math.hypot(5, 3)
-    const expected = [
-      ['between', (5 * 0.6 + 3 * 0.8) / length],
-      ['east', 5 / length],
-      ['north', 3 / length],
-    ] as const
-    expect(scored.map(({ unit, word }) => [unit, word])).toEqual([0, 1].flatMap(unit => expected.map(([word]) => [unit, word])))
-    scored.forEach(({ score }, index) => expect(score).toBeCloseTo(expected[index % 3]![1], 5))
-  })
-
-  it('applies tied wordProj for in-vocabulary words and silu activation', () => {
-    const weights: ModelWeights = {
-      ...tinyModel(),
-      activation: 'silu',
-      wordProj: new Float32Array([2, 0, 0, 2]),
-    }
-    const scored = new CpuModel(weights).run([
-      {
-        words: ['east'],
-        from: 'east',
-      },
       {
         words: ['oov'],
         from: 'oov',
       },
+      {
+        words: ['east'],
+        from: 'east',
+      },
     ])
-    // For 'east' (vocab row [1, 0]), word vector is [3, 4] + [2, 0] = [5, 4]
-    const hEast = 4 / (1 + Math.exp(-4))
-    const outEast = [5 + hEast, 4 - hEast + 1]
-    const lenEast = Math.hypot(outEast[0]!, outEast[1]!)
-    const eastScore = scored.find(item => item.unit === 0 && item.word === 'east')!.score
-    expect(eastScore).toBeCloseTo(outEast[0]! / lenEast, 5)
-    // For 'oov', wordProj does not apply so word vector stays [3, 4]
+    // OOV: pooled = [3, 4], hidden = silu(3 - 1) = silu(2)
     const hOov = 2 / (1 + Math.exp(-2))
     const outOov = [3 + hOov, 4 - hOov + 1]
     const lenOov = Math.hypot(outOov[0]!, outOov[1]!)
-    const oovEastScore = scored.find(item => item.unit === 1 && item.word === 'east')!.score
-    expect(oovEastScore).toBeCloseTo(outOov[0]! / lenOov, 5)
+    const oovExpected = new Map([
+      ['between', (outOov[0]! * 0.6 + outOov[1]! * 0.8) / lenOov],
+      ['east', outOov[0]! / lenOov],
+      ['north', outOov[1]! / lenOov],
+    ])
+    for (const item of scored.filter(entry => entry.unit === 0))
+      expect(item.score).toBeCloseTo(oovExpected.get(item.word)!, 5)
+
+    // In-vocab 'east' (word row [1, 0]): vector = [3, 4] + [2, 0] = [5, 4], hidden = silu(4)
+    const hEast = 4 / (1 + Math.exp(-4))
+    const outEast = [5 + hEast, 4 - hEast + 1]
+    const lenEast = Math.hypot(outEast[0]!, outEast[1]!)
+    const eastScore = scored.find(entry => entry.unit === 1 && entry.word === 'east')!.score
+    expect(eastScore).toBeCloseTo(outEast[0]! / lenEast, 5)
   })
 })
 

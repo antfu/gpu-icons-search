@@ -109,8 +109,8 @@ def export(model: IconWordModel, data: TrainingData, args: argparse.Namespace, d
     """Write the candidate: weight file, parity fixtures, checkpoint and a report of the run."""
     out: Path = args.out
     out.mkdir(parents=True, exist_ok=True)
-    model.quantize = args.bits in (5, 6) or args.fw_bits == 8
-    write_weights(model, data.vocabulary, out / "model.bin", args.bits, args.fw_bits)
+    model.quantize = args.bits == 6
+    write_weights(model, data.vocabulary, out / "model.bin", args.bits)
     write_fixtures(model, data, device, out / "fixtures.json")
     torch.save(model.state_dict(), out / "model.pt")
     settings = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
@@ -137,32 +137,16 @@ def main() -> None:
     )
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument(
-        "--bits", type=int, default=6, choices=[5, 6, 32], help="bits per weight of the two tables"
-    )
-    parser.add_argument(
-        "--fw-bits", type=int, default=8, choices=[8, 32], help="bits per featureWeight entry"
+        "--bits", type=int, default=6, choices=[6, 32], help="bits per weight of the two tables"
     )
     parser.add_argument(
         "--qat-steps", type=int, default=4500, help="last steps that train with quantization rounding"
     )
     parser.add_argument(
-        "--tied-vocab",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="use tied vocabulary input projection",
-    )
-    parser.add_argument(
         "--word-drop", type=float, default=0.25, help="dropout on tied vocabulary id during training"
     )
-    parser.add_argument("--act", type=str, default="silu", choices=["relu", "silu"])
     parser.add_argument("--opp-weight", type=float, default=0.25, help="margin repulsion weight on opposites")
     parser.add_argument("--opp-margin", type=float, default=0.05, help="cosine margin for opposites")
-    parser.add_argument(
-        "--distill-weight",
-        type=float,
-        default=0.0,
-        help="relational cosine distillation weight from cached teacher embeddings",
-    )
     parser.add_argument(
         "--teacher-init",
         action=argparse.BooleanOptionalAction,
@@ -174,24 +158,9 @@ def main() -> None:
     torch.manual_seed(args.seed)
     device = pick_device()
     data = TrainingData(args.targets, args.rows, args.seed, args.phrase_share)
-    model = IconWordModel(
-        args.rows,
-        len(data.vocabulary),
-        args.dim,
-        args.hidden,
-        args.max_scale,
-        tied_vocab=args.tied_vocab,
-        activation=args.act,
-        bits=args.bits,
-        fw_bits=args.fw_bits,
-    ).to(device)
+    model = IconWordModel(args.rows, len(data.vocabulary), args.dim, args.hidden, args.max_scale).to(device)
     teacher_np = load_teacher_embeddings(len(data.vocabulary))
     teacher_inited = init_words_from_teacher(model, teacher_np) if args.teacher_init else False
-    teacher_tensor = (
-        torch.from_numpy(teacher_np).to(device)
-        if (teacher_np is not None and args.distill_weight > 0.0)
-        else None
-    )
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     warmup = 500
     schedule = torch.optim.lr_scheduler.LambdaLR(
@@ -203,9 +172,8 @@ def main() -> None:
     parameters = sum(parameter.numel() for parameter in model.parameters())
     print(
         f"device {device}, {len(data.texts)} queries, {parameters} parameters, "
-        f"dim={args.dim} hidden={args.hidden} bits={args.bits} fw={args.fw_bits} "
-        f"scale={args.max_scale} tied={args.tied_vocab} act={args.act} "
-        f"teacher_init={teacher_inited} distill={args.distill_weight}",
+        f"dim={args.dim} hidden={args.hidden} bits={args.bits} scale={args.max_scale} "
+        f"teacher_init={teacher_inited}",
         flush=True,
     )
 
@@ -214,12 +182,9 @@ def main() -> None:
     swa_sum: dict[str, torch.Tensor] | None = None
     swa_count = 0
     swa_start = args.steps - args.swa_steps
-    prefetcher = BatchPrefetcher(
-        data, args.steps, args.batch, args.prefix, args.typo, args.word_drop if args.tied_vocab else 0.0
-    )
-    vocab_size = len(data.vocabulary)
+    prefetcher = BatchPrefetcher(data, args.steps, args.batch, args.prefix, args.typo, args.word_drop)
     for step, batch in enumerate(prefetcher, start=1):
-        model.quantize = (args.bits in (5, 6) or args.fw_bits == 8) and step > args.steps - args.qat_steps
+        model.quantize = args.bits == 6 and step > args.steps - args.qat_steps
         logits, units, norm_words = model.forward_with_units(
             batch.rows.to(device),
             batch.offsets.to(device),
@@ -237,15 +202,6 @@ def main() -> None:
                 opp_cos = (units.unsqueeze(1) * opp_vecs).sum(dim=-1)
                 opp_loss = (F.relu(opp_cos - args.opp_margin) * opp_mask).sum() / opp_total
                 loss = loss + args.opp_weight * opp_loss
-        if teacher_tensor is not None:
-            idx_a = torch.randint(0, vocab_size, (512,), device=device)
-            idx_b = torch.randint(0, vocab_size, (512,), device=device)
-            t_cos = (teacher_tensor[idx_a] * teacher_tensor[idx_b]).sum(dim=-1)
-            s_cos = (norm_words[idx_a] * norm_words[idx_b]).sum(dim=-1)
-            # Match centered teacher geometry (BGE raw cosines sit around ~0.65 for unrelated words)
-            t_centered = (t_cos - t_cos.mean()).clamp(-0.5, 0.5)
-            s_centered = s_cos - s_cos.mean()
-            loss = loss + args.distill_weight * F.mse_loss(s_centered, t_centered)
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)

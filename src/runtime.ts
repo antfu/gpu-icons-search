@@ -41,15 +41,9 @@ export class GpuModel {
   private readonly vocabIndex: Map<string, number>
 
   constructor(private readonly device: GPUDevice, private readonly weights: ModelWeights) {
-    const { dim, hidden, vocabulary, wordProj, activation } = weights
+    const { dim, hidden, vocabulary } = weights
     this.vocabIndex = new Map(vocabulary.map((word, index) => [word, index]))
-    const shape = {
-      dim,
-      hidden,
-      words: vocabulary.length,
-      hasWordProj: Boolean(wordProj),
-      activation,
-    }
+    const shape = { dim, hidden, words: vocabulary.length }
     const layout = paramLayout(shape)
     const params = new Float32Array(layout.length)
     params.set(weights.gateWeight, layout.gateWeight)
@@ -58,8 +52,7 @@ export class GpuModel {
     params.set(weights.fc1Bias, layout.fc1Bias)
     params.set(weights.fc2Weight, layout.fc2Weight)
     params.set(weights.fc2Bias, layout.fc2Bias)
-    if (wordProj)
-      params.set(wordProj, layout.wordProj)
+    params.set(weights.wordProj, layout.wordProj)
 
     const storage = USAGE.STORAGE
     const features = this.upload(withRowWeights(weights))
@@ -85,16 +78,14 @@ export class GpuModel {
       code: createShader(shape),
     })
     const input = this.inputBuffer
-    const encodeBindings: [number, GPUBuffer][] = [
-      [0, input],
-      [1, features],
-      [2, paramBuffer],
-      [3, units],
-    ]
-    if (wordProj)
-      encodeBindings.push([9, words])
     this.passes = [
-      this.createPass(module, 'encode', encodeBindings),
+      this.createPass(module, 'encode', [
+        [0, input],
+        [1, features],
+        [2, paramBuffer],
+        [3, units],
+        [9, words],
+      ]),
       this.createPass(module, 'score', [
         [0, input],
         [4, units],
